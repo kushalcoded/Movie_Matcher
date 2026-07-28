@@ -32,8 +32,42 @@ Open two browsers (or a phone on your LAN) to test a real room.
 
 ## Deploy
 
-Push to GitHub, import on Vercel, paste the same four env vars. Free tier
-covers this comfortably.
+Free tier covers this comfortably. Nothing in the app writes to disk or holds a
+server-side connection, so it runs unchanged on serverless.
+
+**1. Get the code somewhere Vercel can see it.** Either push to a GitHub repo
+and import it (best long term — every push redeploys), or skip GitHub entirely
+for the first deploy:
+
+```bash
+npx vercel
+```
+
+**2. Environment variables** — the same four from `.env.local`:
+
+| Variable | Notes |
+| --- | --- |
+| `TMDB_TOKEN` | Server only |
+| `NEXT_PUBLIC_SUPABASE_URL` | Bare origin, no `/rest/v1/` |
+| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Safe in the browser by design |
+| `SUPABASE_SERVICE_ROLE_KEY` | **Never** give this the `NEXT_PUBLIC_` prefix — it bypasses every RLS policy, and the prefix would ship it to every visitor |
+
+**3. Match the function region to your database.** Vercel defaults to US East;
+if the Supabase project is in Mumbai, every API route pays a round trip each way
+on top of the TMDB fan-out. Check the region under Supabase → Project Settings →
+General, then set the same one under Vercel → Settings → Functions.
+
+**4. Supabase → Authentication → URL Configuration** — set Site URL to the
+deployed domain.
+
+**5. Before sharing the link widely**, enable captcha on anonymous sign-ins
+(Authentication → Sign In / Providers). Guests are anonymous auth users, so an
+open link is an open door to inflating your monthly active users.
+
+`/api/rooms/start` and `/api/rooms/extend` both declare `maxDuration = 30`. They
+fan out to five TMDB pages plus a history lookup — quick when warm, but a cold
+start over a cross-region database can blow past Vercel's 10s default and fail
+the room on the one action that must not fail.
 
 ## How it works
 

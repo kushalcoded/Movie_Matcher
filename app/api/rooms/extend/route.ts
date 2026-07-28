@@ -1,5 +1,7 @@
 import { admin, requireUser, extendDeck, MAX_ROUNDS } from '@/lib/server';
 
+export const maxDuration = 30; // same TMDB fan-out as /start
+
 /**
  * Refills a running deck. Every phone crosses the low-water mark at roughly the
  * same moment, so this will be called several times at once for one room --

@@ -1,5 +1,10 @@
 import { admin, requireUser, buildDeck } from '@/lib/server';
 
+// Five TMDB pages plus a history lookup. Comfortably under a second warm, but
+// a cold serverless start with a cross-region database can pass Vercel's 10s
+// default and fail the room on the one action that must not fail.
+export const maxDuration = 30;
+
 /** Host-only. Locks the room and freezes one shared deck for everyone. */
 export async function POST(req: Request) {
   try {
