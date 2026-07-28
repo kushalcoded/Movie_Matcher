@@ -2,7 +2,9 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import { supabase, ensureAuth, loadProfile, Movie } from '@/lib/supabase';
+import { supabase, ensureAuth, authedPost, loadProfile, Movie } from '@/lib/supabase';
+
+const LOW_WATER = 10; // cards left before we ask for a refill
 import Lobby from '@/components/Lobby';
 import SwipeDeck from '@/components/SwipeDeck';
 import Runoff from '@/components/Runoff';
@@ -31,6 +33,8 @@ export default function RoomPage() {
   const [match, setMatch] = useState<{ movie_id: number; via: string } | null>(null);
   const [showMatch, setShowMatch] = useState(true);
   const [seenBefore, setSeenBefore] = useState<Set<number>>(new Set());
+  const [deckDry, setDeckDry] = useState(false);
+  const extendedAt = useRef(0);
   const [err, setErr] = useState('');
   const joined = useRef(false);
   const wasMember = useRef(false);
@@ -174,6 +178,30 @@ export default function RoomPage() {
     if (error) unmark(movieId);
   };
 
+  // Derived above the early returns so the auto-extend hook below can see the
+  // queue -- hooks cannot live after a conditional return.
+  const me = members.find((m) => m.user_id === uid);
+  const deck: Movie[] = room?.deck ?? [];
+  const vetoedIds = new Set(vetoes.map((v) => v.movie_id));
+  const superIds = new Set(supers.map((s) => s.movie_id));
+  const remaining = deck.filter((m) => !mySwipes.has(m.id) && !vetoedIds.has(m.id));
+  // Anyone's super-like jumps the queue for everyone who hasn't seen it yet.
+  const queue = [
+    ...remaining.filter((m) => superIds.has(m.id)),
+    ...remaining.filter((m) => !superIds.has(m.id)),
+  ];
+
+  // Top the deck up before it runs dry. Fires once per deck size, so a room
+  // that is capped or out of films doesn't get asked again and again.
+  useEffect(() => {
+    if (!room || room.status !== 'swiping' || deckDry) return;
+    if (queue.length > LOW_WATER || extendedAt.current === deck.length) return;
+    extendedAt.current = deck.length;
+    authedPost('/api/rooms/extend', { code })
+      .then((r) => { if (!r.extended && (r.reason === 'cap' || r.reason === 'exhausted')) setDeckDry(true); })
+      .catch(() => {});
+  }, [queue.length, deck.length, room?.status, deckDry, code]);
+
   if (err)
     return (
       <main className="stack center" style={{ justifyContent: 'center' }}>
@@ -183,17 +211,6 @@ export default function RoomPage() {
     );
 
   if (!room) return <main className="center" style={{ justifyContent: 'center' }}><p className="dim">Loading room…</p></main>;
-
-  const me = members.find((m) => m.user_id === uid);
-  const deck: Movie[] = room.deck ?? [];
-  const vetoedIds = new Set(vetoes.map((v) => v.movie_id));
-  const superIds = new Set(supers.map((s) => s.movie_id));
-  const remaining = deck.filter((m) => !mySwipes.has(m.id) && !vetoedIds.has(m.id));
-  // Anyone's super-like jumps the queue for everyone who hasn't seen it yet.
-  const queue = [
-    ...remaining.filter((m) => superIds.has(m.id)),
-    ...remaining.filter((m) => !superIds.has(m.id)),
-  ];
 
   if (match && showMatch)
     return (

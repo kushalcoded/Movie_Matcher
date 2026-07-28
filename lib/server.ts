@@ -45,7 +45,9 @@ export type Filters = {
 };
 
 const DECK_SIZE = 60;
-export const REJECT_CAP = 2; // a film you passed on twice never comes back
+const PAGES_PER_ROUND = 5;
+export const REJECT_CAP = 2;  // a film you passed on twice never comes back
+export const MAX_ROUNDS = 3;  // opening deck + 2 refills, then the runoff can fire
 
 export type Movie = {
   id: number; title: string; poster: string; year: string; rating: number; overview: string;
@@ -56,7 +58,7 @@ export type Movie = {
  * movies actually streaming on the services the group has, so the deck can't
  * suggest something nobody can play.
  */
-async function fetchPool(filters: Filters, region: string) {
+async function fetchPool(filters: Filters, region: string, fromPage = 1, toPage = PAGES_PER_ROUND) {
   const p = new URLSearchParams({
     watch_region: region,
     with_watch_monetization_types: 'flatrate',
@@ -71,8 +73,9 @@ async function fetchPool(filters: Filters, region: string) {
   if (filters.maxRuntime) p.set('with_runtime.lte', String(filters.maxRuntime));
   if (filters.minYear) p.set('primary_release_date.gte', `${filters.minYear}-01-01`);
 
+  const nums = Array.from({ length: toPage - fromPage + 1 }, (_, i) => fromPage + i);
   const pages = await Promise.all(
-    [1, 2, 3, 4, 5].map((n) => tmdb(`/discover/movie?${p}&page=${n}`).catch(() => ({ results: [] })))
+    nums.map((n) => tmdb(`/discover/movie?${p}&page=${n}`).catch(() => ({ results: [] })))
   );
 
   const seen = new Set<number>();
@@ -110,18 +113,18 @@ async function fetchPool(filters: Filters, region: string) {
  * still occupy slots. Only films dead for *everyone* are dropped outright. If
  * decks start feeling short, over-fetch here in proportion to the auto-passes.
  */
-export async function buildDeck(filters: Filters, region: string, memberIds: string[]) {
-  const pool = await fetchPool(filters, region);
+type Retired = Map<number, Set<string>>; // movie -> members done with it
 
-  const { data: history } = await admin
+async function readHistory(memberIds: string[], movieIds: number[]) {
+  const { data } = await admin
     .from('movie_history')
     .select('user_id, movie_id, rejects, likes, supers, watched')
     .in('user_id', memberIds)
-    .in('movie_id', pool.map((m) => m.id));
+    .in('movie_id', movieIds);
 
-  const retired = new Map<number, Set<string>>(); // movie -> members done with it
-  const wanted = new Set<number>();               // liked or super-liked before
-  for (const h of history ?? []) {
+  const retired: Retired = new Map();
+  const wanted = new Set<number>(); // liked or super-liked before, never matched
+  for (const h of data ?? []) {
     if (h.rejects >= REJECT_CAP || h.watched) {
       if (!retired.has(h.movie_id)) retired.set(h.movie_id, new Set());
       retired.get(h.movie_id)!.add(h.user_id);
@@ -129,22 +132,63 @@ export async function buildDeck(filters: Filters, region: string, memberIds: str
       wanted.add(h.movie_id);
     }
   }
+  return { retired, wanted };
+}
 
-  // Drop only what every single member has retired -- an all-auto-pass card is
-  // a dead slot for the whole room.
+/**
+ * Retired films still take up slots, because the deck is shared and so cannot
+ * shrink per person. Left alone that quietly shortens a heavy user's game --
+ * 60 cards became 53 the first time this was tested. So grow the slice until
+ * even the worst-off member is left with a full deck of cards they'll actually
+ * see, bounded by what the pool has.
+ */
+function sliceForWorstOff(ordered: Movie[], memberIds: string[], retired: Retired) {
+  let size = Math.min(DECK_SIZE, ordered.length);
+  for (let i = 0; i < 6; i++) {
+    const slice = ordered.slice(0, size);
+    const worst = memberIds.reduce(
+      (max, u) => Math.max(max, slice.filter((m) => retired.get(m.id)?.has(u)).length), 0
+    );
+    const need = Math.min(DECK_SIZE + worst, ordered.length);
+    if (need <= size) break;
+    size = need;
+  }
+  return ordered.slice(0, size);
+}
+
+/** Drop what everyone has retired, deal old favourites first, size the slice. */
+function assemble(pool: Movie[], memberIds: string[], retired: Retired, wanted: Set<number>) {
+  // An all-auto-pass card is a dead slot for the whole room, so drop it; a card
+  // only *some* people have retired stays, and they get an auto-pass instead.
   const live = pool.filter((m) => (retired.get(m.id)?.size ?? 0) < memberIds.length);
-
-  // Films someone liked before but the room never matched on get dealt early
-  // rather than buried at card 47.
-  const deck = [
+  const ordered = [
     ...live.filter((m) => wanted.has(m.id)),
     ...live.filter((m) => !wanted.has(m.id)),
-  ].slice(0, DECK_SIZE);
+  ];
+  const cards = sliceForWorstOff(ordered, memberIds, retired);
+  const autoPasses = cards.flatMap((m) =>
+    [...(retired.get(m.id) ?? [])].map((user_id) => ({ user_id, movie_id: m.id }))
+  );
+  return { cards, autoPasses };
+}
 
-  const deckIds = new Set(deck.map((m) => m.id));
-  const autoPasses = [...retired.entries()]
-    .filter(([movieId]) => deckIds.has(movieId))
-    .flatMap(([movieId, users]) => [...users].map((user_id) => ({ user_id, movie_id: movieId })));
+export async function buildDeck(filters: Filters, region: string, memberIds: string[]) {
+  const pool = await fetchPool(filters, region);
+  const { retired, wanted } = await readHistory(memberIds, pool.map((m) => m.id));
+  const { cards, autoPasses } = assemble(pool, memberIds, retired, wanted);
+  return { deck: cards, autoPasses, page: PAGES_PER_ROUND };
+}
 
-  return { deck, autoPasses };
+/** Next round of cards, skipping anything already dealt in this room. */
+export async function extendDeck(
+  filters: Filters, region: string, memberIds: string[],
+  alreadyDealt: Set<number>, fromPage: number
+) {
+  const nextPage = fromPage + PAGES_PER_ROUND;
+  const pool = (await fetchPool(filters, region, fromPage + 1, nextPage))
+    .filter((m) => !alreadyDealt.has(m.id));
+  if (!pool.length) return { cards: [], autoPasses: [], page: nextPage };
+
+  const { retired, wanted } = await readHistory(memberIds, pool.map((m) => m.id));
+  return { ...assemble(pool, memberIds, retired, wanted), page: nextPage };
 }

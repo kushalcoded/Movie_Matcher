@@ -15,7 +15,7 @@ export async function POST(req: Request) {
       .from('members').select('user_id').eq('room_id', room.id);
     const memberIds = (members ?? []).map((m) => m.user_id);
 
-    const { deck, autoPasses } = await buildDeck(room.filters ?? {}, room.region, memberIds);
+    const { deck, autoPasses, page } = await buildDeck(room.filters ?? {}, room.region, memberIds);
     if (deck.length < 5) {
       return Response.json(
         { error: 'those filters leave almost nothing to watch -- loosen them' },
@@ -23,7 +23,9 @@ export async function POST(req: Request) {
       );
     }
 
-    await admin.from('rooms').update({ deck, status: 'swiping' }).eq('id', room.id);
+    await admin.from('rooms')
+      .update({ deck, status: 'swiping', deck_rounds: 1, deck_page: page })
+      .eq('id', room.id);
 
     // Must land after the deck is saved: the history trigger reads titles out
     // of rooms.deck, and auto=true keeps these out of everyone's history.
